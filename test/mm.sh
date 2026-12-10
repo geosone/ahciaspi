@@ -11,12 +11,12 @@
 #
 # Sources (override if needed):
 #   MSCAB   Windows 9x cabinet with HIMEM.SYS/EMM386.EXE
-#   JEMM_ZIP, HIMEMX_ZIP, MAX386 (386MAX.SYS, see ~/mars/386MAX: make)
+#   JEMM_ZIP, HIMEMX_ZIP, MAX386 (386MAX.SYS, see ~/mars/DOS/Open386MAX: make)
 
 MSCAB=${MSCAB:-"$HOME/Iso/Windows 98/Windows98/WIN95/WIN95_02.CAB"}
 JEMM_ZIP=${JEMM_ZIP:-$DOS/JemmB_v586.zip}
 HIMEMX_ZIP=${HIMEMX_ZIP:-$DOS/HimemX340.zip}
-MAX386=${MAX386:-$HOME/mars/386MAX/build/bin/386MAX.SYS}
+MAX386=${MAX386:-$HOME/mars/DOS/Open386MAX/build/bin/386MAX.SYS}
 
 # mm_setup OUTDIR IMAGE: copy the files of $MM onto IMAGE and print the
 # CONFIG.SYS lines that load it (without CR)
