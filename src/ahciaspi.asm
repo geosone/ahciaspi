@@ -1114,6 +1114,7 @@ packet_bounce:
         mov     [x_bufp], ax
         mov     [x_bufp+2], cs
         mov     [x_write], dl
+        mov     byte [x_dma], 0         ; internal commands: PIO
         jmp     ide_packet
 .ahci:  push    bp
         push    ecx
@@ -1460,12 +1461,13 @@ ide_packet:
         in      al, dx                  ;   until the drive has finished
         or      al, 1
         out     dx, al
+        call    bm_wait                 ; only the bus master is polled
+        jc      .timeout
         mov     ax, (TFD_BSY | TFD_DRQ) << 8
         mov     ecx, [tmo_ticks]
         call    ide_wait
         jc      .timeout
         mov     [x_tfd], al
-        call    bm_drain                ; the FIFO into memory
         call    bm_stop                 ; -> AL = bus master status
         test    al, 2                   ; error (PCI abort)
         jnz     .bmerr
@@ -1633,28 +1635,54 @@ bm_setup:
         stc
         ret
 
-; after the drive is done: wait (at most 2-3 ticks) until the bus master
-; has written its FIFO to memory, i.e. is no longer active or reports the
-; interrupt.  Stopping it at once loses the last bytes on some chips (VIA).
-bm_drain:
+; wait until the bus master is done: no longer active (all of the PRD
+; table moved), or interrupt / error.  Only the bus master is polled: an
+; access to the drive's registers ends its Ultra DMA burst, and some
+; drives (LG GH22LP20 on a VIA VT6421) then abort the command (sense
+; B/00/06) with their read position already moved on.  The drive is
+; looked at only after a second, then every half second, for a command
+; it ended early (an error: nIEN keeps the interrupt bit from being set).
+; CF after [tmo_ticks].
+bm_wait:
         push    eax
         push    dx
         push    esi
+        push    edi
         pushf
         sti
         call    get_ticks
         mov     esi, eax
-        mov     dx, [ide_bmport]
+        mov     edi, 18                 ; first look at the drive
+.poll:  mov     dx, [ide_bmport]
         add     dx, 2
-.poll:  in      al, dx
-        and     al, 5
-        cmp     al, 1                   ; still active, no interrupt
-        jne     .done
+        in      al, dx
+        test    al, 6                   ; interrupt / error
+        jnz     .done
+        test    al, 1                   ; no longer active
+        jz      .done
         call    get_ticks
         sub     eax, esi
-        cmp     eax, 3
-        jb      .poll                   ; (midnight wrap: negative, ends)
+        jns     .elapsed
+        call    get_ticks               ; midnight: restart
+        mov     esi, eax
+        mov     edi, 18
+        jmp     .poll
+.elapsed:
+        cmp     eax, [tmo_ticks]
+        ja      .tmo
+        cmp     eax, edi
+        jb      .poll
+        add     edi, 9
+        mov     dx, [ide_ctl]           ; alternate status
+        in      al, dx
+        test    al, TFD_BSY | TFD_DRQ   ; the drive ended the command
+        jnz     .poll
 .done:  popf
+        clc
+        jmp     .out
+.tmo:   popf
+        stc
+.out:   pop     edi
         pop     esi
         pop     dx
         pop     eax
@@ -2221,6 +2249,7 @@ srb_exec:
         push    ax
         call    unmap_data
         pop     ax
+        mov     byte [x_dma], 0         ; auto sense etc.: PIO
 .xdone: mov     byte [s_map], MAP_NONE
         jmp     .done_exec
 

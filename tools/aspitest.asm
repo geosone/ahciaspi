@@ -319,6 +319,44 @@ test_target:
         mov     si, msg_t_rd6cmp
         call    report_zf
 
+        ; READ(10) past the end must give CHECK CONDITION (on IDE with
+        ; DMA: a command the drive ends without data), and the block
+        ; read again afterwards still the same data
+        mov     di, cdb_read10
+        mov     eax, [blocks]
+        add     eax, 100
+        bswap   eax
+        mov     [di+3], eax
+        mov     ecx, [blksize]
+        mov     bx, buf2
+        mov     al, SRB_DIR_IN
+        call    scsi
+        cmp     byte [srb+SRB_TargStat], 2
+        jne     .rdend
+        mov     al, [srb+SRB_CDB+10+2]  ; sense key: ILLEGAL REQUEST
+        and     al, 0Fh
+        cmp     al, 5
+.rdend: mov     si, msg_t_rdend
+        call    report_zf
+        call    print_sense
+        mov     di, cdb_read10
+        mov     eax, [rd_lba]
+        bswap   eax
+        mov     [di+3], eax
+        mov     ecx, [blksize]
+        mov     bx, buf2
+        mov     al, SRB_DIR_IN
+        call    scsi
+        mov     si, msg_t_rd10
+        call    check_status
+        jc      .modesense
+        mov     si, buf
+        mov     di, buf2
+        mov     cx, [blksize]
+        repe    cmpsb
+        mov     si, msg_t_rdagain
+        call    report_zf
+
 .modesense:
         ; MODE SENSE(6), all pages; devices that do not know page 3Fh
         ; (ILLEGAL REQUEST / invalid field) are asked for page 01h
@@ -773,6 +811,8 @@ msg_t_cap       db      'READ CAPACITY', 0
 msg_t_rd10      db      'READ(10)', 0
 msg_t_rd6       db      'READ(6)', 0
 msg_t_rd6cmp    db      'READ(6) data equals READ(10)', 0
+msg_t_rdend     db      'READ(10) past the end gives ILLEGAL REQUEST', 0
+msg_t_rdagain   db      'the block read again gives the same data', 0
 msg_t_msense    db      'MODE SENSE(6)', 0
 msg_t_mshdr     db      'MODE SENSE(6) header converted', 0
 msg_t_auto      db      'INQUIRY with direction auto', 0
