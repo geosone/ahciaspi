@@ -8,7 +8,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$ROOT/build/biosfix
-BASE=${WIN311IMG:-$HOME/mars/eusbaspi/build/win311/win311.img}
+BASE=${WIN311IMG:-$ROOT/build/win311/win311.img}
 MSCAB=${MSCAB:-"$HOME/Iso/Windows 98/Windows98/WIN95/WIN95_02.CAB"}
 rm -rf "$OUT"; mkdir -p "$OUT/c"
 cp "$BASE" "$OUT/test.img"
