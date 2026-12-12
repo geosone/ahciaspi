@@ -1465,6 +1465,7 @@ ide_packet:
         call    ide_wait
         jc      .timeout
         mov     [x_tfd], al
+        call    bm_drain                ; the FIFO into memory
         call    bm_stop                 ; -> AL = bus master status
         test    al, 2                   ; error (PCI abort)
         jnz     .bmerr
@@ -1630,6 +1631,33 @@ bm_setup:
         ret
 .full:  popad
         stc
+        ret
+
+; after the drive is done: wait (at most 2-3 ticks) until the bus master
+; has written its FIFO to memory, i.e. is no longer active or reports the
+; interrupt.  Stopping it at once loses the last bytes on some chips (VIA).
+bm_drain:
+        push    eax
+        push    dx
+        push    esi
+        pushf
+        sti
+        call    get_ticks
+        mov     esi, eax
+        mov     dx, [ide_bmport]
+        add     dx, 2
+.poll:  in      al, dx
+        and     al, 5
+        cmp     al, 1                   ; still active, no interrupt
+        jne     .done
+        call    get_ticks
+        sub     eax, esi
+        cmp     eax, 3
+        jb      .poll                   ; (midnight wrap: negative, ends)
+.done:  popf
+        pop     esi
+        pop     dx
+        pop     eax
         ret
 
 ; stop the bus master of [ide_bmport] -> AL = its status (bits cleared)
