@@ -31,10 +31,12 @@
 ;   working.
 ; - Classic IDE channels (1F0h, 170h, native channels of PCI IDE / RAID
 ;   cards such as SiI0680, Promise, HighPoint, ITE8212 found in their I/O
-;   BARs, and /P: ports) are driven with ATAPI
-;   PACKET commands in PIO mode, polled, data moved by the CPU straight into
-;   the client buffer.  Only DEVICE RESET is used, never a channel reset, so
-;   a BIOS disk on the same channel is not disturbed.
+;   BARs, and /P: ports) are driven with ATAPI PACKET commands, polled.
+;   Reads and writes of whole blocks go by bus master DMA (SFF-8038i,
+;   BAR4 of the controller) when the BIOS set a DMA mode in the drive,
+;   everything else in PIO, data moved by the CPU straight into the client
+;   buffer.  Only DEVICE RESET is used, never a channel reset, so a BIOS
+;   disk on the same channel is not disturbed.
 ; - Several ASPI managers: DOS only finds the SCSIMGR$ loaded last.  If one
 ;   is already loaded (e.g. USBASPI.SYS, ASPI8DOS.SYS), AHCIASPI chains to
 ;   it: its host adapters keep their numbers, ours follows, and requests
@@ -64,7 +66,8 @@ DMA_CL          equ     800h            ; command list (1 KB aligned, slot 0)
 DMA_CT          equ     880h            ; command table (128 byte aligned)
 DMA_SCRATCH     equ     980h            ; dword scratch for INT 15h access
 DMA_FIS         equ     0A00h           ; received FIS area (256 byte aligned)
-DMA_USED        equ     0B00h
+DMA_BMPRD       equ     0B00h           ; IDE bus master PRD table (16 x 8)
+DMA_USED        equ     0B80h
 DMA_RESERVE     equ     DMA_USED + 800h ; including alignment slack
 
 ; result codes of ahci_exec
@@ -101,6 +104,7 @@ IDE_IEN         equ     08h             ; device control: interrupts on
 IDE_BCL         equ     0F000h          ; byte count limit per DRQ block
 ATA_DEVICE_RESET equ    08h
 MAX_IDE_CH      equ     10
+BM_PRD_MAX      equ     16              ; bus master PRD entries
 
 ; device flags
 DF_DMA          equ     01h
@@ -227,6 +231,8 @@ ct_ptr          dw      0
 scratch_ptr     dw      0
 phys_bounce     dd      0
 phys_cl         dd      0
+phys_bmprd      dd      0               ; IDE bus master PRD table
+bmprd_ptr       dw      0
 phys_ct         dd      0
 phys_fis        dd      0
 phys_scratch    dd      0
@@ -240,10 +246,12 @@ dev_pnum        times MAX_DEV db 0
 dev_trans       times MAX_DEV db 0      ; TR_AHCI / TR_IDE
 dev_ctl         times MAX_DEV dw 0      ; IDE: device control port
 dev_sel         times MAX_DEV db 0      ; IDE: A0h master, B0h slave
+dev_bm          times MAX_DEV dw 0      ; IDE: bus master registers (0: PIO)
 
 ; IDE transfer state
 ide_base        dw      0
 ide_ctl         dw      0
+ide_bmport      dw      0               ; bus master registers of the device
 ide_sel         db      0
 x_bufp          dd      0               ; PIO data pointer
 x_rem           dd      0               ; PIO bytes left in the buffer
@@ -281,6 +289,7 @@ x_over          db      0               ; device wanted to move more data
 x_ata           db      0               ; ATA command: x_tf / x_cnt in the FIS
 x_tf            dd      0               ; FIS bytes 4..7: sector, cylinder, device
 x_cnt           db      0               ; FIS sector count
+x_dma           db      0               ; IDE: bus master DMA for this command
 cdb_buf         times 16 db 0
 
 ; SCSI request state
@@ -1161,6 +1170,8 @@ ide_setdev:
         mov     [ide_ctl], ax
         mov     al, [dev_sel+bx]
         mov     [ide_sel], al
+        mov     ax, [dev_bm+si]
+        mov     [ide_bmport], ax
         pop     si
         pop     ax
         ret
@@ -1403,11 +1414,16 @@ ide_packet:
         call    ide_irq_off
         call    ide_select
         jc      .timeout
-        mov     dx, IDE_FEATURE
+        cmp     byte [x_dma], 0
+        je      .nodma
+        call    bm_setup                ; PRD table, direction, not started
+        jc      .protocol
+.nodma: mov     dx, IDE_FEATURE
         call    ide_port
-        xor     al, al                  ; PIO, no overlap
+        mov     al, [x_dma]             ; PIO / DMA (bit 0), no overlap
         out     dx, al
         inc     dx                      ; interrupt reason / sector count
+        xor     al, al
         out     dx, al
         mov     dx, IDE_BCL_LO
         call    ide_port
@@ -1438,6 +1454,32 @@ ide_packet:
         mov     cx, 8
 .send:  rep     outsw
         call    ide_delay
+        cmp     byte [x_dma], 0
+        je      .phase
+        mov     dx, [ide_bmport]        ; DMA: start the bus master and wait
+        in      al, dx                  ;   until the drive has finished
+        or      al, 1
+        out     dx, al
+        mov     ax, (TFD_BSY | TFD_DRQ) << 8
+        mov     ecx, [tmo_ticks]
+        call    ide_wait
+        jc      .timeout
+        mov     [x_tfd], al
+        call    bm_stop                 ; -> AL = bus master status
+        test    al, 2                   ; error (PCI abort)
+        jnz     .bmerr
+        mov     al, [x_tfd]
+        test    al, TFD_ERR
+        jnz     .finish
+        mov     eax, [x_rem]            ; all of it (DMA has no count)
+        mov     [x_xfer], eax
+        mov     dword [x_rem], 0
+        mov     al, [x_tfd]
+        jmp     .finish
+.bmerr: mov     [x_tfd], al
+        mov     byte [x_res], XR_HBA
+        call    ide_devreset
+        jmp     .irq
 .phase: mov     ax, TFD_BSY << 8
         mov     ecx, [tmo_ticks]
         call    ide_wait
@@ -1482,10 +1524,128 @@ ide_packet:
 .timeout:
         mov     byte [x_res], XR_TIMEOUT
         call    ide_devreset
-.irq:   call    ide_irq_on
+.irq:   cmp     byte [x_dma], 0
+        je      .irqon
+        call    bm_stop
+.irqon: call    ide_irq_on
         pop     es
         popad
         mov     al, [x_res]
+        ret
+
+;-----------------------------------------------------------------------------
+; IDE bus master DMA (SFF-8038i), polled: the drive's status ends it
+;-----------------------------------------------------------------------------
+; read / write commands of whole blocks go by DMA; everything else (small
+; or odd-sized answers that old drives get wrong with DMA) by PIO
+dma_opcodes     db      28h, 0A8h, 0BEh, 0B9h, 2Ah, 0AAh
+dma_opcodes_len equ     $ - dma_opcodes
+
+; the SRB's data for IDE device BX: x_dma = 1 and the data mapped
+; (map_data) if this command goes by bus master DMA
+ide_dma_map:
+        mov     byte [x_dma], 0
+        test    byte [dev_flags+bx], DF_DMA
+        jz      .ret
+        cmp     byte [s_xlate], XL_NONE
+        jne     .ret
+        cmp     byte [s_dir], 0
+        je      .ret
+        mov     eax, [s_len]
+        or      eax, eax
+        jz      .ret
+        test    al, 15                  ; multiples of 16 bytes (as Linux)
+        jnz     .ret
+        cmp     eax, 10000h
+        ja      .ret
+        mov     al, [cdb_buf]
+        mov     si, dma_opcodes
+        mov     cx, dma_opcodes_len
+.op:    cmp     al, [si]
+        je      .map
+        inc     si
+        loop    .op
+.ret:   ret
+.map:   call    map_data                ; AHCI PRDT: physical pieces
+        jc      .ret
+        mov     byte [x_dma], 1
+        ret
+
+; bus master PRD table from the AHCI PRDT (pieces split at 64 KB
+; boundaries), registers of [ide_bmport] set up, not started.  CF if the
+; table is full.
+bm_setup:
+        pushad
+        mov     si, [ct_ptr]
+        add     si, CT_PRDT
+        mov     di, [bmprd_ptr]
+        mov     cx, [x_nprd]
+        xor     bp, bp                  ; entries
+.ent:   jcxz    .done
+        mov     eax, [si]               ; physical address
+        mov     ebx, [si+12]
+        and     ebx, 3FFFFFh
+        inc     ebx                     ; bytes
+.chunk: mov     edx, eax                ; up to the next 64 KB boundary
+        and     edx, 0FFFFh
+        neg     edx
+        add     edx, 10000h
+        cmp     edx, ebx
+        jbe     .c1
+        mov     edx, ebx
+.c1:    cmp     bp, BM_PRD_MAX
+        jae     .full
+        mov     [di], eax
+        mov     [di+4], dx              ; 0 = 64 KB
+        mov     word [di+6], 0
+        add     di, 8
+        inc     bp
+        add     eax, edx
+        sub     ebx, edx
+        jnz     .chunk
+        add     si, 16
+        dec     cx
+        jmp     .ent
+.done:  or      bp, bp
+        jz      .full
+        or      byte [di-1], 80h        ; end of table
+        mov     dx, [ide_bmport]
+        xor     al, al                  ; stopped
+        out     dx, al
+        add     dx, 2
+        in      al, dx
+        or      al, 6                   ; clear interrupt and error
+        out     dx, al
+        add     dx, 2
+        mov     eax, [phys_bmprd]
+        out     dx, eax
+        sub     dx, 4
+        mov     al, 8                   ; device to memory
+        cmp     byte [x_write], 0
+        je      .dir
+        xor     al, al
+.dir:   out     dx, al
+        popad
+        clc
+        ret
+.full:  popad
+        stc
+        ret
+
+; stop the bus master of [ide_bmport] -> AL = its status (bits cleared)
+bm_stop:
+        push    dx
+        mov     dx, [ide_bmport]
+        in      al, dx
+        and     al, 0FEh
+        out     dx, al
+        add     dx, 2
+        in      al, dx
+        push    ax
+        or      al, 6
+        out     dx, al
+        pop     ax
+        pop     dx
         ret
 
 ;=============================================================================
@@ -2026,7 +2186,13 @@ srb_exec:
         call    ata_scsi
         jmp     .xdone
 .ide_packet:
+        call    ide_dma_map             ; bus master DMA, or PIO
         call    ide_packet
+        cmp     byte [x_dma], 0
+        je      .xdone
+        push    ax
+        call    unmap_data
+        pop     ax
 .xdone: mov     byte [s_map], MAP_NONE
         jmp     .done_exec
 
@@ -2682,6 +2848,9 @@ ide_bases       dw      1F0h, 170h
                 times MAX_IDE_CH - 2 dw 0
 ide_ctls        dw      3F6h, 376h
                 times MAX_IDE_CH - 2 dw 0
+ide_bms         times MAX_IDE_CH dw 0   ; bus master registers per channel
+ide_bm          dw      0               ; of the channel being scanned
+pc_off          db      0               ; channel's offset in the BM block
 pci_lastbus     db      0
 is_v86          db      0
 pci_bdf         dw      0
@@ -3271,6 +3440,8 @@ setup_dma_area:
         mov     [ct_ptr], ax
         lea     ax, [bx+DMA_SCRATCH]
         mov     [scratch_ptr], ax
+        lea     ax, [bx+DMA_BMPRD]
+        mov     [bmprd_ptr], ax
 
         ; bounce buffer and control block each sit within one 4 KB page
         lea     ax, [bx+DMA_BOUNCE]
@@ -3283,6 +3454,10 @@ setup_dma_area:
         call    get_phys
         jc      .fail
         mov     [phys_cl], eax
+        push    eax
+        add     eax, DMA_BMPRD - DMA_CL
+        mov     [phys_bmprd], eax
+        pop     eax
         add     eax, DMA_CT - DMA_CL
         mov     [phys_ct], eax
         add     eax, DMA_FIS - DMA_CT
@@ -3795,13 +3970,25 @@ scan_pci_ide:
         je      .raid
         jmp     .func0
 .ide:   test    dl, 01h                 ; primary in native mode?
-        jz      .ide2
+        jz      .ide1c
         mov     di, PCI_BAR0
         call    pci_channel
+        jmp     .ide2
+.ide1c: test    dl, 80h                 ; compatibility: 1F0h, bus master?
+        jz      .ide2
+        mov     ax, 1F0h
+        mov     byte [pc_off], 0
+        call    pci_bm
 .ide2:  test    dl, 04h                 ; secondary in native mode?
-        jz      .func0
+        jz      .ide2c
         mov     di, PCI_BAR0 + 8
         call    pci_channel
+        jmp     .func0
+.ide2c: test    dl, 80h                 ; compatibility: 170h
+        jz      .func0
+        mov     ax, 170h
+        mov     byte [pc_off], 8
+        call    pci_bm
         jmp     .func0
 .raid:  mov     di, PCI_BAR0
         call    pci_channel
@@ -3827,6 +4014,12 @@ scan_pci_ide:
 pci_channel:
         push    bx
         push    dx
+        mov     ax, di                  ; BAR0: +0, BAR2: +8 in the bus
+        sub     al, PCI_BAR0            ;   master block (VIA VT6421: its
+        cmp     dword [pci_vendev], 32491106h ; PATA channel at BAR2: +16,
+        jne     .off                    ;   as Linux sata_via)
+        add     al, al
+.off:   mov     [pc_off], al
         call    pci_rd
         test    cl, 1                   ; must be an I/O BAR
         jz      .out
@@ -3849,6 +4042,9 @@ pci_channel:
         or      cl, PCI_CMD_IO
         call    pci_wr
 .add:   call    add_ide_ch
+        push    dx
+        call    pci_bm
+        pop     dx
         cmp     byte [opt_verbose], 0
         je      .out
         push    si
@@ -3875,6 +4071,42 @@ pci_channel:
         pop     bx
         ret
 
+; bus master block of device [pci_bdf] (BAR4) + [pc_off] for the channel
+; with command block AX; turns bus mastering on.  Keeps DL.
+pci_bm: push    ax
+        push    di
+        push    ecx
+        mov     di, PCI_BAR0 + 16
+        call    pci_rd
+        test    cl, 1                   ; I/O BAR
+        jz      .out
+        and     cl, 0FCh
+        jcxz    .out
+        movzx   di, byte [pc_off]
+        add     cx, di
+        push    bx                      ; the channel's entry
+        xor     bx, bx
+        movzx   di, byte [ide_count]
+.find:  or      di, di
+        jz      .nf
+        cmp     [ide_bases+bx], ax
+        je      .set
+        add     bx, 2
+        dec     di
+        jmp     .find
+.set:   mov     [ide_bms+bx], cx
+        pop     bx
+        mov     di, PCI_CMD             ; bus master on
+        call    pci_rd
+        or      cl, PCI_CMD_MASTER
+        call    pci_wr
+        jmp     .out
+.nf:    pop     bx
+.out:   pop     ecx
+        pop     di
+        pop     ax
+        ret
+
 ;-----------------------------------------------------------------------------
 ; Scan the classic IDE channels for ATAPI devices
 ;-----------------------------------------------------------------------------
@@ -3890,6 +4122,8 @@ scan_ide:
         mov     [ide_base], ax
         mov     ax, [ide_ctls+si]
         mov     [ide_ctl], ax
+        mov     ax, [ide_bms+si]
+        mov     [ide_bm], ax
         mov     dx, [ide_base]          ; nothing decoded at this port?
         add     dx, IDE_STATUS
         in      al, dx
@@ -3917,6 +4151,8 @@ probe_ide:
         mov     [dev_ctl+di], ax
         mov     al, [ide_sel]
         mov     [dev_sel+bx], al
+        mov     ax, [ide_bm]
+        mov     [dev_bm+di], ax
         mov     byte [dev_trans+bx], TR_IDE
         mov     byte [dev_flags+bx], 0
         call    identify_packet
@@ -3927,7 +4163,28 @@ probe_ide:
         jc      .out
         call    find_bios_drive
         jmp     .found
-.atapi: and     byte [dev_flags+bx], ~(DF_DMA | DF_DMADIR)  ; PIO only
+.atapi: ; bus master DMA: the channel has a bus master block, the drive
+        ; does DMA without DMADIR, and the BIOS selected a DMA mode in it
+        ; (words 63 / 88; the controller's timings are left as they are)
+        mov     di, bx
+        add     di, di
+        cmp     word [dev_bm+di], 0
+        je      .pio
+        test    byte [dev_flags+bx], DF_DMADIR
+        jnz     .pio
+%ifdef FORCE_BMDMA
+        jmp     .dma                    ; (test build: QEMU selects no mode)
+%endif
+        mov     si, [bounce_ptr]
+        test    word [si+63*2], 0700h   ; multiword DMA mode selected
+        jnz     .dma
+        test    byte [si+53*2], 04h     ; word 88 valid
+        jz      .pio
+        test    word [si+88*2], 7F00h   ; Ultra DMA mode selected
+        jnz     .dma
+.pio:   and     byte [dev_flags+bx], ~(DF_DMA | DF_DMADIR)
+        mov     word [dev_bm+di], 0
+.dma:
         call    inquiry_dev
         call    find_bios_drive
 .found: inc     byte [dev_count]

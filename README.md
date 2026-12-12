@@ -8,6 +8,8 @@ The drives can be connected to:
 - PCI IDE and RAID cards in native mode (SiI0680, Promise, HighPoint, ITE8212, ...),
 - any other IDE channel given with `/P:`.
 
+Data moves by DMA: on AHCI always, on IDE channels by bus master DMA (the controller's bus master registers, BAR4) when the BIOS set a DMA mode in the drive. There only reads and writes of whole blocks (`READ(10)`/`(12)`, `READ CD`, `WRITE(10)`/`(12)`) use DMA; other commands, and drives in a PIO mode, use PIO. `/PIO` turns DMA off.
+
 It also offers ATA cartridge drives, on IDE channels and on AHCI ports (through an IDE to SATA adapter). These are plain ATA (not ATAPI) disks with removable media, such as the SyQuest EZ135 and EZFlyer 230. See [ATA cartridge drives](#ata-cartridge-drives).
 
 It also works in the DOS boxes of Windows 3.x, and together with other ASPI managers (USBASPI, [EUSBASPI](https://github.com/geosone/eusbaspi), ASPI8DOS, ...): AHCIASPI chains to a manager loaded before it.
@@ -99,7 +101,7 @@ gives vendor `ATA` and the IDE model as the product
 (`SyQuest EZFlyer 230`), so ASPIFDD takes the drive.
 
 SCSI commands are translated to ATA (`src/ata.inc`), polled and addressed by
-CHS, since these drives have no LBA. IDE moves the data in PIO. AHCI uses
+CHS, since these drives have no LBA. IDE moves their data in PIO. AHCI uses
 one FIS per command, with the data in the bounce buffer, 4 sectors per
 command:
 

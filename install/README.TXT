@@ -18,6 +18,10 @@ The drives can be connected to
     ITE8212, ...),
   - any other IDE channel given with /P:.
 
+Data moves by DMA: on AHCI always, on IDE channels by bus master DMA
+when the BIOS set a DMA mode in the drive (reads and writes of whole
+blocks; other commands use PIO).  /PIO turns DMA off.
+
 AHCIASPI also works in the DOS boxes of Windows 3.x.
 
 License: GNU General Public License version 2 or (at your option) any later
