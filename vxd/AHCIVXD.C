@@ -168,6 +168,7 @@ static int pio32 = 1, do_int13 = 1, logall, use_dma = 1;
 static u8 sector[512];           /* identify / compare buffer */
 static u32 n_bd[3], n_i13[3], s_bd, s_i13;   /* statistics (log at exit) */
 static u32 n_dma, kb_dma;        /* DMA commands, KB the controller transferred */
+static u32 n_noirq;              /* IDE DMA commands that ended without the interrupt */
 static u32 n_fix;                /* BIOS VDS fixes */
 static char names[4][8] = { "AHCI80", "AHCI81", "AHCI82", "AHCI83" };
 
@@ -527,7 +528,7 @@ static int alloc_dma( void )
 static int ide_dma( struct disk *d, u64 lba, u32 n, u8 *buf, int op )
 {
 	static const u8 cmd28[2] = { 0xC8, 0xCA }, cmd48[2] = { 0x25, 0x35 };
-	u32 *prd = (u32 *)( amem + 0x800 ), bytes = n * 512, t0;
+	u32 *prd = (u32 *)( amem + 0x800 ), bytes = n * 512, t0, polls, idle;
 	int ext = d->lba48 && ( lba + n > 0x0FFFFFFFULL || n > 256 );
 	int i, rc = E_OK, st;
 	u8 bst;
@@ -545,7 +546,11 @@ static int ide_dma( struct disk *d, u64 lba, u32 n, u8 *buf, int op )
 	outb( d->bm + 2, 0x06 );             /* clear interrupt and error */
 	outd( d->bm + 4, amem_phys + 0x800 );
 	outb( d->bm, op == BDC_READ ? 0x08 : 0x00 );   /* direction: 8 = to memory */
-	outb( d->ctl, 0x02 );                /* nIEN: polled */
+	/* the drive's interrupt on: its INTRQ sets the bus master's interrupt
+	   bit, which ends the wait below (we run with interrupts disabled and
+	   read the status register, which takes INTRQ back, before they are
+	   enabled again) */
+	outb( d->ctl, 0x00 );
 	if ( ext ) {
 		outb( d->base + IDE_COUNT, (u8)( n >> 8 ) );
 		outb( d->base + IDE_LBA0, (u8)( lba >> 24 ) );
@@ -558,19 +563,35 @@ static int ide_dma( struct disk *d, u64 lba, u32 n, u8 *buf, int op )
 	outb( d->base + IDE_LBA2, (u8)( lba >> 16 ) );
 	outb( d->base + IDE_CMD, ext ? cmd48[op] : cmd28[op] );
 	outb( d->bm, ( op == BDC_READ ? 0x08 : 0x00 ) | 0x01 );   /* start */
+	/* Only the bus master is polled until it reports the drive's interrupt
+	   (or an error): an access to the drive's registers while it is still
+	   in or ending an Ultra DMA burst gives CRC errors or a hung command on
+	   VIA controllers (ahciaspi #2).  The system time stands still with
+	   interrupts disabled, so the limits also count the polls (~1 us each):
+	   a bus master that stopped without an interrupt is given 0.1 s, then
+	   the drive's status decides; 30 s for the whole command. */
 	t0 = vxd_time();
-	for ( ;; ) {                         /* until the device and the DMA are done */
+	for ( polls = idle = 0;; polls++ ) {
 		bst = inb( d->bm + 2 );
-		st = inb( d->ctl );
-		if ( !( st & ST_BSY ) && ( !( bst & 1 ) || ( st & ( ST_ERR | ST_DF ) ) ) )
+		if ( bst & 6 )
 			break;
-		if ( vxd_time() - t0 > 30000 ) {
+		if ( !( bst & 1 ) && ++idle > 100000UL ) {
+			n_noirq++;
+			break;
+		}
+		if ( polls > 30000000UL || ( !( polls & 0xFFF ) && vxd_time() - t0 > 30000 ) ) {
 			rc = E_TIMEOUT;
 			break;
 		}
 	}
 	outb( d->bm, 0 );                    /* stop */
-	if ( rc == E_OK && ( ( st & ( ST_ERR | ST_DF ) ) || ( bst & 2 ) ) )
+	if ( rc == E_OK ) {
+		st = ide_wait( d, 0, 30000 );
+		if ( st < 0 )
+			rc = E_TIMEOUT;
+	}
+	bst |= inb( d->bm + 2 ) & 2;
+	if ( rc == E_OK && ( ( st & ( ST_ERR | ST_DF | ST_DRQ ) ) || ( bst & 2 ) ) )
 		rc = E_DEVICE;
 	outb( d->bm + 2, 0x06 );
 	inb( d->base + IDE_STATUS );
@@ -631,6 +652,9 @@ static void add_ide( u16 base, u16 ctl, u16 bm )
 		if ( ide_identify( d ) == 0 ) {
 			u16 *id = (u16 *)sector;
 			/* bus master DMA if the BIOS set a (U)DMA mode */
+#ifdef FORCE_BMDMA
+			id[63] |= 0x0100;    /* test build: QEMU's BIOS selects no mode */
+#endif
 			if ( bm && use_dma && ( ( id[53] & 4 && id[88] & 0x7F00 ) || ( id[63] & 0x0700 ) ) && !alloc_dma() ) {
 				d->bm = bm;
 				d->dma = 1;
@@ -909,6 +933,9 @@ static void log_stats( void )
 	}
 	if ( n_dma ) {
 		lputs( ", DMA " ); ldec( n_dma ); lputs( " commands, " ); ldec( kb_dma ); lputs( " KB" );
+	}
+	if ( n_noirq ) {
+		lputs( ", without interrupt " ); ldec( n_noirq );
 	}
 	lputc( '\n' );
 }
