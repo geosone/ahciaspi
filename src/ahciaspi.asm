@@ -8,6 +8,8 @@
 ;
 ; Build:  nasm -f bin -o AHCIASPI.SYS ahciaspi.asm
 ;         (-DE9LOG mirrors all init output to the QEMU debug console)
+;         (-DDMALOG: a screen line for each IDE DMA command that failed
+;          or took a second or more)
 ;
 ; CONFIG.SYS:
 ;   DEVICE=AHCIASPI.SYS [/C:n] [/ID:name] [/M:x] [/PIO] [/RAWINQ] [/T:s] [/Q] [/V]
@@ -290,6 +292,7 @@ x_ata           db      0               ; ATA command: x_tf / x_cnt in the FIS
 x_tf            dd      0               ; FIS bytes 4..7: sector, cylinder, device
 x_cnt           db      0               ; FIS sector count
 x_dma           db      0               ; IDE: bus master DMA for this command
+x_dmairq        db      0               ; IDE DMA: the drive's interrupt ends it
 cdb_buf         times 16 db 0
 
 ; SCSI request state
@@ -1405,9 +1408,14 @@ ide_packet:
         push    es
         call    ide_setdev
         mov     dword [x_tfd], 0
+        mov     byte [x_dmairq], 0
         mov     dword [x_xfer], 0
         mov     byte [x_over], 0
         mov     byte [x_res], XR_OK
+%ifdef DMALOG
+        mov     byte [dl_bms], 0FFh
+        mov     byte [dl_alt], 0
+%endif
         mov     ax, [x_bufp]            ; start from a normalized pointer
         mov     di, ax
         mov     es, [x_bufp+2]
@@ -1419,6 +1427,7 @@ ide_packet:
         je      .nodma
         call    bm_setup                ; PRD table, direction, not started
         jc      .protocol
+        call    bm_irq_on               ; legacy channel: interrupt on
 .nodma: mov     dx, IDE_FEATURE
         call    ide_port
         mov     al, [x_dma]             ; PIO / DMA (bit 0), no overlap
@@ -1453,10 +1462,23 @@ ide_packet:
         test    byte [dev_flags+bx], DF_CDB16
         jz      .send
         mov     cx, 8
-.send:  rep     outsw
+.send:  cmp     byte [x_dmairq], 0      ; drop an interrupt of the packet
+        je      .sendp                  ;   request (the status read above
+        push    dx                      ;   took it back from the drive)
+        mov     dx, [ide_bmport]
+        add     dx, 2
+        in      al, dx
+        or      al, 4
+        out     dx, al
+        pop     dx
+.sendp: rep     outsw
         call    ide_delay
         cmp     byte [x_dma], 0
         je      .phase
+%ifdef DMALOG
+        call    get_ticks
+        mov     [dl_t0], eax
+%endif
         mov     dx, [ide_bmport]        ; DMA: start the bus master and wait
         in      al, dx                  ;   until the drive has finished
         or      al, 1
@@ -1531,6 +1553,12 @@ ide_packet:
         je      .irqon
         call    bm_stop
 .irqon: call    ide_irq_on
+%ifdef DMALOG
+        cmp     byte [x_dma], 0
+        je      .nolog
+        call    dl_report
+.nolog:
+%endif
         pop     es
         popad
         mov     al, [x_res]
@@ -1658,8 +1686,11 @@ bm_wait:
         in      al, dx
         test    al, 6                   ; interrupt / error
         jnz     .done
+        cmp     byte [x_dmairq], 0      ; legacy channel: only the drive's
+        jne     .time                   ;   interrupt ends it
         test    al, 1                   ; no longer active
         jz      .done
+.time:
         call    get_ticks
         sub     eax, esi
         jns     .elapsed
@@ -1673,6 +1704,9 @@ bm_wait:
         cmp     eax, edi
         jb      .poll
         add     edi, 9
+%ifdef DMALOG
+        mov     byte [dl_alt], 1
+%endif
         mov     dx, [ide_ctl]           ; alternate status
         in      al, dx
         test    al, TFD_BSY | TFD_DRQ   ; the drive ended the command
@@ -1688,6 +1722,29 @@ bm_wait:
         pop     eax
         ret
 
+; Legacy channel (IRQ 14/15 with the BIOS handler): the device's interrupt
+; is enabled while the bus master runs, and only the bus master's interrupt
+; bit ends the wait, as UDVD2 does.  When a VIA bus master is no longer
+; active, the drive may still be ending its Ultra DMA burst; an access to
+; its registers then gives CRC errors (Sony CRX230E, sense 4/08/03) or a
+; drive that never ends the command (Pioneer DVR-106D) on a VIA PM880.
+; A native-mode channel keeps nIEN: nobody services its PCI line.
+bm_irq_on:
+        push    ax
+        push    dx
+        mov     dx, [ide_ctl]
+        cmp     dx, 3F6h
+        je      .legacy
+        cmp     dx, 376h
+        jne     .out
+.legacy:
+        mov     al, IDE_IEN
+        out     dx, al
+        mov     byte [x_dmairq], 1
+.out:   pop     dx
+        pop     ax
+        ret
+
 ; stop the bus master of [ide_bmport] -> AL = its status (bits cleared)
 bm_stop:
         push    dx
@@ -1701,8 +1758,152 @@ bm_stop:
         or      al, 6
         out     dx, al
         pop     ax
+%ifdef DMALOG
+        cmp     byte [dl_bms], 0FFh     ; the first stop of the command
+        jne     .kept
+        mov     [dl_bms], al
+.kept:
+%endif
         pop     dx
         ret
+
+%ifdef DMALOG
+;-----------------------------------------------------------------------------
+; Test builds (-DDMALOG): one screen line for each DMA command that failed
+; or took a second or more:
+;   dma <CDB 0-9> rR sSS eEE bBB tTTTT [a]
+;   R = 0 ok, 1 check, 2 timeout, 3 HBA; SS/EE = drive status/error;
+;   BB = bus master status; TTTT = ticks; a = the drive was looked at
+;   while the bus master ran.  After a check, the sense follows: kK/AA/QQ
+;-----------------------------------------------------------------------------
+dl_t0           dd      0
+dl_bms          db      0
+dl_alt          db      0
+dl_pend         db      0
+
+dl_report:
+        call    get_ticks
+        sub     eax, [dl_t0]
+        mov     ebp, eax
+        cmp     byte [x_res], XR_OK
+        jne     .log
+        cmp     byte [dl_alt], 0
+        jne     .log
+        cmp     ebp, 18
+        jb      .out
+.log:   mov     si, dl_s_dma
+        call    dl_str
+        mov     si, cdb_buf
+        mov     cx, 10
+.cdb:   mov     al, [si]
+        call    dl_hex8
+        inc     si
+        loop    .cdb
+        mov     ax, 'r' | ' ' << 8
+        call    dl_tag
+        mov     al, [x_res]
+        call    dl_hex8
+        mov     ax, 's' | ' ' << 8
+        call    dl_tag
+        mov     al, [x_tfd]
+        call    dl_hex8
+        mov     ax, 'e' | ' ' << 8
+        call    dl_tag
+        mov     al, [x_tfd+1]
+        call    dl_hex8
+        mov     ax, 'b' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_bms]
+        call    dl_hex8
+        mov     ax, 't' | ' ' << 8
+        call    dl_tag
+        mov     ax, bp
+        xchg    al, ah
+        call    dl_hex8
+        xchg    al, ah
+        call    dl_hex8
+        cmp     byte [dl_alt], 0
+        je      .noalt
+        mov     si, dl_s_alt
+        call    dl_str
+.noalt: mov     byte [dl_pend], 0
+        cmp     byte [x_res], XR_CHECK
+        jne     .crlf
+        mov     byte [dl_pend], 1       ; auto_sense adds the sense
+        ret
+.crlf:  mov     si, dl_s_crlf
+        call    dl_str
+.out:   ret
+
+; after auto_sense: " kK/AA/QQ" from the SRB's sense data at ES:DI
+dl_sense:
+        cmp     byte [cs:dl_pend], 0
+        je      .out
+        mov     byte [cs:dl_pend], 0
+        push    ds
+        push    cs
+        pop     ds
+        mov     ax, 'k' | ' ' << 8
+        call    dl_tag
+        mov     al, [es:di+2]
+        and     al, 0Fh
+        call    dl_hex8
+        mov     al, '/'
+        call    dl_putc
+        mov     al, [es:di+12]
+        call    dl_hex8
+        mov     al, '/'
+        call    dl_putc
+        mov     al, [es:di+13]
+        call    dl_hex8
+        mov     si, dl_s_crlf
+        call    dl_str
+        pop     ds
+.out:   ret
+
+dl_tag: push    ax                      ; " <AL>"
+        mov     al, ah
+        call    dl_putc
+        pop     ax
+        jmp     dl_putc
+dl_str: lodsb
+        or      al, al
+        jz      .e
+        call    dl_putc
+        jmp     dl_str
+.e:     ret
+dl_hex8:
+        push    ax
+        shr     al, 4
+        call    .nib
+        pop     ax
+        push    ax
+        and     al, 0Fh
+        call    .nib
+        pop     ax
+        ret
+.nib:   add     al, '0'
+        cmp     al, '9'
+        jbe     dl_putc
+        add     al, 7
+dl_putc:
+%ifdef E9LOG
+        out     0E9h, al
+%endif
+        push    ax
+        push    bx
+        push    bp
+        mov     ah, 0Eh
+        mov     bx, 7
+        int     10h
+        pop     bp
+        pop     bx
+        pop     ax
+        ret
+dl_s_dma        db      'dma ', 0
+dl_s_alt        db      ' a', 0
+dl_s_crlf       db      13, 10, 0
+%endif
 
 ;=============================================================================
 ; Windows 3.x enhanced mode running (its INT 2Fh 1605h / 1606h broadcasts).
@@ -2852,7 +3053,14 @@ auto_sense:
         jbe     .copy
         mov     cx, 252
 .copy:  mov     si, [bounce_ptr]
+%ifdef DMALOG
+        push    di
         rep     movsb
+        pop     di
+        call    dl_sense
+%else
+        rep     movsb
+%endif
         jmp     .out
 .fake:  ; REQUEST SENSE failed: build sense data from the ATA error register
         push    di
@@ -4730,6 +4938,18 @@ print_dev:
         call    print
 .atapi: mov     si, msg_dma
         test    byte [dev_flags+bx], DF_DMA
+%ifdef DMALOG
+        jz      .nobm
+        mov     si, msg_dmabm
+        call    print
+        mov     di, bx
+        add     di, di
+        mov     ax, [dev_bm+di]
+        call    print_hex16
+        mov     si, msg_dmabm2
+        jmp     .mode
+.nobm:
+%endif
         jnz     .mode
         mov     si, msg_pio
 .mode:  call    print
@@ -4889,6 +5109,10 @@ msg_master      db      ' master', 0
 msg_slave       db      ' slave', 0
 msg_open        db      ' (', 0
 msg_dma         db      ', DMA)', 13, 10, 0
+%ifdef DMALOG
+msg_dmabm       db      ', DMA bm ', 0
+msg_dmabm2      db      ')', 13, 10, 0
+%endif
 msg_pio         db      ', PIO)', 13, 10, 0
 msg_ata_disk    db      ': ATA disk, ignored', 13, 10, 0
 msg_ata         db      ', ATA', 0
