@@ -9,7 +9,8 @@
 ; Build:  nasm -f bin -o AHCIASPI.SYS ahciaspi.asm
 ;         (-DE9LOG mirrors all init output to the QEMU debug console)
 ;         (-DDMALOG: a screen line for each IDE DMA command that failed
-;          or took a second or more)
+;          or took a second or more and each PIO command that failed;
+;          /V adds PCI config registers 40h-4Fh of PCI IDE cards)
 ;
 ; CONFIG.SYS:
 ;   DEVICE=AHCIASPI.SYS [/C:n] [/ID:name] [/M:x] [/PIO] [/RAWINQ] [/T:s] [/Q] [/V]
@@ -293,6 +294,8 @@ x_tf            dd      0               ; FIS bytes 4..7: sector, cylinder, devi
 x_cnt           db      0               ; FIS sector count
 x_dma           db      0               ; IDE: bus master DMA for this command
 x_dmairq        db      0               ; IDE DMA: the drive's interrupt ends it
+x_ffbusy        db      0               ; ide_wait: FFh status = busy
+x_bms           db      0               ; IDE DMA: bus master status at its stop
 cdb_buf         times 16 db 0
 
 ; SCSI request state
@@ -1212,13 +1215,23 @@ ide_wait:
 .poll:  mov     dx, IDE_STATUS
         call    ide_port
         in      al, dx
+%ifdef DMALOG
+        mov     [dl_lst], al
+%endif
         cmp     al, 0FFh
+        jne     .nff
+        cmp     byte [x_ffbusy], 0      ; FFh: no device, or busy
         je      .fail
+%ifdef DMALOG
+        inc     word [dl_nff]
+%endif
+        jmp     .busy
+.nff:
         mov     ah, al
         and     ah, bh
         cmp     ah, bl
         je      .ok
-        push    ax
+.busy:  push    ax
         call    get_ticks
         sub     eax, esi
         js      .wrap
@@ -1415,6 +1428,11 @@ ide_packet:
 %ifdef DMALOG
         mov     byte [dl_bms], 0FFh
         mov     byte [dl_alt], 0
+        mov     dword [dl_bs0], 0FFFFFFFFh
+        mov     byte [dl_lst], 0FFh
+        mov     word [dl_nff], 0
+        call    get_ticks
+        mov     [dl_t0], eax
 %endif
         mov     ax, [x_bufp]            ; start from a normalized pointer
         mov     di, ax
@@ -1483,17 +1501,45 @@ ide_packet:
         in      al, dx                  ;   until the drive has finished
         or      al, 1
         out     dx, al
+%ifdef DMALOG
+        add     dx, 2
+        in      al, dx
+        mov     [dl_bs0], al
+%endif
         call    bm_wait                 ; only the bus master is polled
+%ifdef DMALOG
+        pushf
+        push    eax
+        push    dx
+        mov     dx, [ide_bmport]
+        add     dx, 2
+        in      al, dx
+        mov     [dl_bs1], al
+        mov     dx, [ide_ctl]
+        in      al, dx
+        mov     [dl_as1], al
+        call    get_ticks
+        sub     eax, [dl_t0]
+        mov     [dl_tw], al
+        pop     dx
+        pop     eax
+        popf
+%endif
         jc      .timeout
-        mov     ax, (TFD_BSY | TFD_DRQ) << 8
-        mov     ecx, [tmo_ticks]
+        call    bm_stop                 ; stopped before the drive is read,
+        mov     [x_bms], al             ;   as Linux does: an Acard ATP865
+        mov     ax, (TFD_BSY | TFD_DRQ) << 8 ; reads FFh from the drive's
+        mov     ecx, [tmo_ticks]        ;   registers while it is started
+        mov     byte [x_ffbusy], 1
         call    ide_wait
+        mov     byte [x_ffbusy], 0
         jc      .timeout
         mov     [x_tfd], al
-        call    bm_stop                 ; -> AL = bus master status
-        test    al, 2                   ; error (PCI abort)
-        jnz     .bmerr
-        mov     al, [x_tfd]
+        test    byte [x_bms], 2         ; error (PCI abort)
+        jz      .bmok
+        mov     al, [x_bms]
+        jmp     .bmerr
+.bmok:  mov     al, [x_tfd]
         test    al, TFD_ERR
         jnz     .finish
         mov     eax, [x_rem]            ; all of it (DMA has no count)
@@ -1554,10 +1600,7 @@ ide_packet:
         call    bm_stop
 .irqon: call    ide_irq_on
 %ifdef DMALOG
-        cmp     byte [x_dma], 0
-        je      .nolog
         call    dl_report
-.nolog:
 %endif
         pop     es
         popad
@@ -1780,6 +1823,12 @@ dl_t0           dd      0
 dl_bms          db      0
 dl_alt          db      0
 dl_pend         db      0
+dl_bs0          db      0
+dl_bs1          db      0
+dl_as1          db      0
+dl_tw           db      0
+dl_lst          db      0
+dl_nff          dw      0
 
 dl_report:
         call    get_ticks
@@ -1787,6 +1836,10 @@ dl_report:
         mov     ebp, eax
         cmp     byte [x_res], XR_OK
         jne     .log
+        cmp     byte [x_dma], 0         ; PIO: failed commands only
+        je      .out
+        cmp     byte [x_dmairq], 0      ; native channel: every command
+        je      .log
         cmp     byte [dl_alt], 0
         jne     .log
         cmp     ebp, 18
@@ -1826,7 +1879,34 @@ dl_report:
         je      .noalt
         mov     si, dl_s_alt
         call    dl_str
-.noalt: mov     byte [dl_pend], 0
+.noalt: cmp     byte [x_dma], 0
+        je      .nobm
+        mov     ax, 'w' | ' ' << 8      ; " wB0B1 xAS yTW zLS"
+        call    dl_tag
+        mov     al, [dl_bs0]
+        call    dl_hex8
+        mov     al, [dl_bs1]
+        call    dl_hex8
+        mov     ax, 'x' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_as1]
+        call    dl_hex8
+        mov     ax, 'y' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_tw]
+        call    dl_hex8
+        mov     ax, 'z' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_lst]
+        call    dl_hex8
+        mov     ax, 'v' | ' ' << 8      ; FFh status reads after the DMA
+        call    dl_tag
+        mov     ax, [dl_nff]
+        xchg    al, ah
+        call    dl_hex8
+        xchg    al, ah
+        call    dl_hex8
+.nobm:  mov     byte [dl_pend], 0
         cmp     byte [x_res], XR_CHECK
         jne     .crlf
         mov     byte [dl_pend], 1       ; auto_sense adds the sense
@@ -4329,6 +4409,21 @@ pci_channel:
         call    putc
         mov     ax, dx
         call    print_hex16
+%ifdef DMALOG
+        push    di                      ; config registers 40h-4Fh
+        push    ecx
+        mov     di, 40h
+.cfg:   mov     al, ' '
+        call    putc
+        call    pci_rd
+        mov     eax, ecx
+        call    print_hex32
+        add     di, 4
+        cmp     di, 50h
+        jb      .cfg
+        pop     ecx
+        pop     di
+%endif
         mov     si, msg_crlf
         call    print
         pop     si
