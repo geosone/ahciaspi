@@ -295,6 +295,8 @@ x_cnt           db      0               ; FIS sector count
 x_dma           db      0               ; IDE: bus master DMA for this command
 x_dmairq        db      0               ; IDE DMA: the drive's interrupt ends it
 x_ffbusy        db      0               ; ide_wait: FFh status = busy
+x_idtry         db      0               ; ide_identify: retry done
+x_idsel         db      0               ; ide_identify: status after select
 x_bms           db      0               ; IDE DMA: bus master status at its stop
 cdb_buf         times 16 db 0
 
@@ -1253,6 +1255,36 @@ ide_wait:
         pop     bx
         ret
 
+; after a command: wait until BSY is clear and DRQ or ERR is set.  A slow
+; drive (Iomega ZIP 100 on an ATP865 card, #4) can still read 00h a few
+; microseconds after the command, before it raises BSY.  ECX = ticks.
+; -> AL = status, CF on timeout.
+ide_waitreq:
+        push    esi
+        push    ebx
+        mov     ebx, ecx
+        call    get_ticks
+        mov     esi, eax
+.again: mov     ax, TFD_BSY << 8
+        mov     ecx, ebx
+        call    ide_wait
+        jc      .out
+        test    al, TFD_ERR | TFD_DRQ
+        jnz     .ok
+        mov     cl, al
+        call    get_ticks
+        sub     eax, esi                ; midnight wrap: timeout
+        cmp     eax, ebx
+        mov     al, cl
+        jb      .again
+        stc
+        jmp     .out
+.ok:    clc
+.out:   mov     ecx, ebx
+        pop     ebx
+        pop     esi
+        ret
+
 ; select the device and wait until it is idle.  CF on failure.
 ide_select:
         push    ecx
@@ -1465,9 +1497,8 @@ ide_packet:
         mov     al, ATA_PACKET
         out     dx, al
         call    ide_delay
-        mov     ax, TFD_BSY << 8        ; wait for the packet request
-        mov     ecx, 19
-        call    ide_wait
+        mov     ecx, 19                 ; wait for the packet request
+        call    ide_waitreq
         jc      .timeout
         test    al, TFD_ERR
         jnz     .finish
@@ -1829,6 +1860,88 @@ dl_as1          db      0
 dl_tw           db      0
 dl_lst          db      0
 dl_nff          dw      0
+dl_ps           db      0
+dl_pm           db      0FFh
+dl_pl           db      0FFh
+dl_pstep        db      0
+dl_pst          db      0
+
+; scan_ide: "chan PPPP sSS mMM lLL" = status before any select, after
+; selecting the master, the slave (FF = not looked at / nothing)
+dl_chan:
+        pusha
+        mov     si, dl_s_chan
+        call    dl_str
+        mov     ax, [ide_base]
+        xchg    al, ah
+        call    dl_hex8
+        xchg    al, ah
+        call    dl_hex8
+        mov     ax, 's' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_ps]
+        call    dl_hex8
+        mov     ax, 'm' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_pm]
+        call    dl_hex8
+        mov     ax, 'l' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_pl]
+        call    dl_hex8
+        mov     si, dl_s_crlf
+        call    dl_str
+        mov     byte [dl_pl], 0FFh
+        popa
+        ret
+
+; ide_identify failed: "idf PPPP DD pP sSS tTTTT" = port, select byte,
+; step (1 = waiting after the select, 2 = after IDENTIFY PACKET / its
+; status), last status, ticks
+dl_idf:
+        pushad
+        mov     si, dl_s_idf
+        call    dl_str
+        mov     ax, [ide_base]
+        xchg    al, ah
+        call    dl_hex8
+        xchg    al, ah
+        call    dl_hex8
+        mov     al, ' '
+        call    dl_putc
+        mov     al, [ide_sel]
+        call    dl_hex8
+        mov     ax, 'p' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_pstep]
+        call    dl_hex8
+        mov     ax, 's' | ' ' << 8
+        call    dl_tag
+        mov     al, [dl_pst]
+        call    dl_hex8
+        mov     ax, 't' | ' ' << 8
+        call    dl_tag
+        call    get_ticks
+        sub     eax, [dl_t0]
+        xchg    al, ah
+        call    dl_hex8
+        xchg    al, ah
+        call    dl_hex8
+        mov     ax, 'g' | ' ' << 8      ; signature (cylinder registers)
+        call    dl_tag
+        mov     dx, IDE_BCL_HI
+        call    ide_port
+        in      al, dx
+        call    dl_hex8
+        dec     dx
+        in      al, dx
+        call    dl_hex8
+        mov     si, dl_s_crlf
+        call    dl_str
+        popad
+        ret
+dl_s_chan       db      'chan ', 0
+dl_s_idf        db      'idf ', 0
 
 dl_report:
         call    get_ticks
@@ -4484,10 +4597,35 @@ scan_ide:
         mov     [ide_ctl], ax
         mov     ax, [ide_bms+si]
         mov     [ide_bm], ax
-        mov     dx, [ide_base]          ; nothing decoded at this port?
+        ; nothing decoded at this port?  The status of the device the BIOS
+        ; selected last may read FFh when it is absent (an Acard ATP865
+        ; with a ZIP drive as the master: the slave was selected), so
+        ; each device is selected and looked at
+        mov     dx, [ide_base]
         add     dx, IDE_STATUS
         in      al, dx
+%ifdef DMALOG
+        mov     [dl_ps], al
+%endif
+        mov     al, 0A0h
+        call    ide_seltest
+%ifdef DMALOG
+        mov     [dl_pm], al
+%endif
         cmp     al, 0FFh
+        jne     .probe
+        mov     al, 0B0h
+        call    ide_seltest
+%ifdef DMALOG
+        mov     [dl_pl], al
+%endif
+        cmp     al, 0FFh
+.probe:
+%ifdef DMALOG
+        pushf
+        call    dl_chan
+        popf
+%endif
         je      .next
         mov     byte [ide_sel], 0A0h
         call    probe_ide
@@ -4496,6 +4634,22 @@ scan_ide:
 .next:  add     si, 2
         jmp     .chan
 .done:  ret
+
+; select device AL (A0h / B0h) on ide_base -> AL = its status, FFh also
+; for 7Fh (nothing there, data line 7 pulled down)
+ide_seltest:
+        push    dx
+        mov     dx, [ide_base]
+        add     dx, IDE_SELECT
+        out     dx, al
+        call    ide_delay
+        inc     dx                      ; IDE_STATUS
+        in      al, dx
+        cmp     al, 7Fh
+        jne     .out
+        mov     al, 0FFh
+.out:   pop     dx
+        ret
 
 ; probe the device ide_base / ide_sel
 probe_ide:
@@ -4560,28 +4714,41 @@ ide_identify:
         pushad
         call    ide_setdev
         call    ide_irq_off
-        mov     dx, IDE_SELECT
+        mov     byte [x_idtry], 0
+        mov     ecx, 19                 ; 1 s for an answer
+.again: mov     dx, IDE_SELECT
         call    ide_port
         mov     al, [ide_sel]
         out     dx, al
         call    ide_delay
+%ifdef DMALOG
+        mov     byte [dl_pstep], 1
+        call    get_ticks
+        mov     [dl_t0], eax
+%endif
+        push    ecx
         mov     ax, (TFD_BSY | TFD_DRQ) << 8
         mov     ecx, 19
         call    ide_wait
+        pop     ecx
         jc      .fail
+        mov     [x_idsel], al
+%ifdef DMALOG
+        mov     byte [dl_pstep], 2
+        cmp     byte [x_idtry], 0
+        je      .st2
+        mov     byte [dl_pstep], 4
+.st2:
+%endif
         mov     dx, IDE_COMMAND
         call    ide_port
         mov     al, ATA_IDENTIFY_PACKET
         out     dx, al
         call    ide_delay
-        mov     ax, TFD_BSY << 8
-        mov     ecx, 19
-        call    ide_wait
-        jc      .fail
+        call    ide_waitreq
+        jc      .noans
         test    al, TFD_ERR
         jnz     .fail
-        test    al, TFD_DRQ
-        jz      .fail
         mov     dx, IDE_DATA
         call    ide_port
         push    es
@@ -4595,7 +4762,52 @@ ide_identify:
         popad
         clc
         ret
-.fail:  call    ide_irq_on
+        ; no answer to IDENTIFY PACKET DEVICE from a device that answered
+        ; the select (an Iomega ZIP 100 on an ATP865 card read 00h for a
+        ; whole second, #4): DEVICE RESET, and when it
+        ; shows the packet signature 14h EBh, once more with 5 s
+.noans: cmp     byte [x_idtry], 0
+        jne     .fail
+        test    byte [x_idsel], 0FFh
+        jz      .fail                   ; 00h after select: nothing there
+%ifdef DMALOG
+        mov     [dl_pst], al
+        call    dl_idf
+        mov     byte [dl_pstep], 3
+        call    get_ticks
+        mov     [dl_t0], eax
+%endif
+        inc     byte [x_idtry]
+        mov     dx, IDE_SELECT
+        call    ide_port
+        mov     al, [ide_sel]
+        out     dx, al
+        call    ide_delay
+        mov     dx, IDE_COMMAND
+        call    ide_port
+        mov     al, ATA_DEVICE_RESET
+        out     dx, al
+        call    ide_delay
+        mov     ax, TFD_BSY << 8
+        mov     ecx, 5 * 182 / 10
+        call    ide_wait
+        jc      .fail
+        mov     dx, IDE_BCL_LO          ; a packet device's signature,
+        call    ide_port                ;   else nothing more is waited for
+        in      al, dx
+        cmp     al, 14h
+        jne     .fail
+        inc     dx
+        in      al, dx
+        cmp     al, 0EBh
+        jne     .fail
+        jmp     .again                  ; ECX = 5 s for the answer
+.fail:
+%ifdef DMALOG
+        mov     [dl_pst], al
+        call    dl_idf
+%endif
+        call    ide_irq_on
         popad
         stc
         ret
